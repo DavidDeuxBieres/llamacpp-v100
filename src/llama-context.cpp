@@ -258,6 +258,8 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
+    hadamard_rotations(model.hadamard_rotations),
+    hadamard_inverses(model.hadamard_inverses),
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd())) {
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
@@ -3037,6 +3039,8 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
+        /*.hadamard_rotations =*/ &hadamard_rotations,
+        /*.hadamard_inverses  =*/ &hadamard_inverses,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs     =*/ n_outputs,
         /*.expert_tables =*/ model.expert_tables.get(),

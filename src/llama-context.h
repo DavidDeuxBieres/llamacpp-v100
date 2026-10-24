@@ -294,6 +294,8 @@ private:
     std::unique_ptr<llama_expert_mask> expert_mask;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
+    llama_hadamard_rotations hadamard_rotations;
+    llama_hadamard_rotations hadamard_inverses;
 
     llama_memory_ptr memory;
 

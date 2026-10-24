@@ -329,6 +329,7 @@ template <> struct mmsmt_layout<T> {                                            
 MMSMT_LAYOUT(GGML_TYPE_Q8_0,   272, 272, 1,  4,  16,  4, false)
 MMSMT_LAYOUT(GGML_TYPE_Q4_0,   144, 144, 2,  2,  16,  8, false)
 MMSMT_LAYOUT(GGML_TYPE_Q2_0,    72,  72, 4,  1,   8,  8, false)
+MMSMT_LAYOUT(GGML_TYPE_PQ2_0,   68,  68, 4,  1,   4,  4, false)
 MMSMT_LAYOUT(GGML_TYPE_Q4_K,   144, 144, 2,  2,  16, 16, false)
 MMSMT_LAYOUT(GGML_TYPE_Q5_K,   176, 176, 2,  2,  16, 16, false)
 MMSMT_LAYOUT(GGML_TYPE_Q6_K,   210, 224, 2,  2,   4, 16, true)
@@ -451,6 +452,53 @@ template <> struct mmsmt_reader<GGML_TYPE_Q2_0> {
         uint32_t w[18];
         mmsmt_load_words<18, L::RW, L::PARITY>(hp + 72*C, w);
         mmsmt_q40_q20_chunk<NTILES, true>(cpart, w, act, act_stride, r, k0);
+    }
+    template <int NTILES>
+    static __device__ __forceinline__ void finish(float (&crun)[NTILES][8], float (&cpart)[NTILES*MMSMT_NACC][8], const uint8_t * __restrict__ hp, const int lane) {
+        GGML_UNUSED_VARS(hp, lane);
+        mmsmt_fold<NTILES>(crun, cpart);
+    }
+};
+
+// PQ2_0: 2 blocks of 128 elements (34 B each = 68 B, 17 words) per 256-element super-block.
+// Block 0 has d in low half of w[0] and qs[0..31] in w[0]>>16 .. w[8]&0xffff;
+// Block 1 has d in high half of w[8] and qs[0..31] in w[9..16].
+template <> struct mmsmt_reader<GGML_TYPE_PQ2_0> {
+    using L = mmsmt_layout<GGML_TYPE_PQ2_0>;
+    template <int NTILES, int C>
+    static __device__ __forceinline__ void chunk(MMSMT_READER_ARGS) {
+        GGML_UNUSED_VARS(crun, lane);
+        uint32_t w[17];
+        mmsmt_load_words<17, L::RW, L::PARITY>(hp + 68*C, w);
+        #pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            uint32_t q[8];
+            uint32_t d;
+            if (b == 0) {
+                d = mmsmt_h2(__half2float(__ushort_as_half((unsigned short) (w[0] & 0xffff))));
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    q[i] = __funnelshift_r(w[i], w[i + 1], 16);
+                }
+            } else {
+                d = mmsmt_h2(__half2float(__ushort_as_half((unsigned short) (w[8] >> 16))));
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    q[i] = w[9 + i];
+                }
+            }
+            #pragma unroll
+            for (int hh = 0; hh < 4; ++hh) {
+                uint32_t bq[8][2];
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    const uint32_t qb = (q[2*hh + s/4] >> (8*(s % 4))) & 0xffu;
+                    const uint32_t u  = (qb & 0x3u) | ((qb & 0xCu) << 6) | ((qb & 0x30u) << 12) | ((qb & 0xC0u) << 18);
+                    MMSMT_BQ_MUL(bq, s, u, MMSMT_BIAS_1025, d);
+                }
+                mmsmt_sub<NTILES, 8>(cpart, act, act_stride, r, k0 + 128*b + 32*hh, bq);
+            }
+        }
     }
     template <int NTILES>
     static __device__ __forceinline__ void finish(float (&crun)[NTILES][8], float (&cpart)[NTILES*MMSMT_NACC][8], const uint8_t * __restrict__ hp, const int lane) {
@@ -1026,6 +1074,7 @@ static int mmsmt_nsb(const ggml_type type) {
         case GGML_TYPE_Q8_0:   return mmsmt_layout<GGML_TYPE_Q8_0>::NSB;
         case GGML_TYPE_Q4_0:   return mmsmt_layout<GGML_TYPE_Q4_0>::NSB;
         case GGML_TYPE_Q2_0:   return mmsmt_layout<GGML_TYPE_Q2_0>::NSB;
+        case GGML_TYPE_PQ2_0:  return mmsmt_layout<GGML_TYPE_PQ2_0>::NSB;
         case GGML_TYPE_Q4_K:   return mmsmt_layout<GGML_TYPE_Q4_K>::NSB;
         case GGML_TYPE_Q5_K:   return mmsmt_layout<GGML_TYPE_Q5_K>::NSB;
         case GGML_TYPE_Q6_K:   return mmsmt_layout<GGML_TYPE_Q6_K>::NSB;
@@ -1047,6 +1096,7 @@ static bool mmsmt_type_supported(const ggml_type type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
             return true;
         default:
             return false;
@@ -1082,6 +1132,7 @@ bool ggml_cuda_should_use_mmsmt(const ggml_tensor * src0, const ggml_tensor * sr
         case GGML_TYPE_Q8_0:    // 0.93 at 5, 1.08 at 6
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
         default:
             break;
     }
@@ -1195,6 +1246,9 @@ void ggml_cuda_mul_mat_smt(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             break;
         case GGML_TYPE_Q2_0:
             mmsmt_launch<GGML_TYPE_Q2_0>(ntiles, grid, stream, (const char *) src0->data, src0->nb[1], x16.get(), out, ne00, ne01, ne11, sb_per_split, ablate);
+            break;
+        case GGML_TYPE_PQ2_0:
+            mmsmt_launch<GGML_TYPE_PQ2_0>(ntiles, grid, stream, (const char *) src0->data, src0->nb[1], x16.get(), out, ne00, ne01, ne11, sb_per_split, ablate);
             break;
         default:
             GGML_ABORT("mmsmt: unsupported type");
