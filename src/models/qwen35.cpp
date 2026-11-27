@@ -520,7 +520,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        // the Hadamard-latent embedding table (prism.hadamard.inverse_weight_names) stores
+        // rotated rows: build_embd_rows restores the primal basis (h = s * (H z)) exactly like
+        // the trunk path. Without it the draft head sees rotated embeddings (~2% acceptance).
+        tok_embd = build_embd_rows(tok_embd_w, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -687,7 +690,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
             if (it + 1 == (uint32_t) n_tokens) {
                 break;
             }
-            ggml_tensor * e_new = ggml_get_rows(ctx0, tok_embd_w, id_it);
+            ggml_tensor * e_new = build_embd_rows(tok_embd_w, id_it);
             ggml_tensor * h_new = ggml_view_2d(ctx0, h_nextn, n_embd_row, 1, h_nextn->nb[1], (size_t) it * h_nextn->nb[1]);
             ggml_tensor * e_pre = ggml_view_2d(ctx0, e_cur, n_embd_row, it + 1, e_cur->nb[1], 0);
             ggml_tensor * h_pre = ggml_view_2d(ctx0, h_cur, n_embd_row, it + 1, h_cur->nb[1], 0);
