@@ -259,6 +259,38 @@ static void dequantize_block_cont_cuda(const void * __restrict__ vx, dst_t * __r
     dequantize_block_cuda<qk, qr, dequantize_kernel, dst_t>(vx, y, k, 1, 1, 1, k/qk, k/qk, k/qk, stream);
 }
 
+
+// PQ2_0 -> f16, one thread per 8 weights (2 qs bytes) -> one 16-byte store. Same values as the
+// generic dequantize_block path ((c - 1) * d computed in f32, rounded to f16), just vectorised.
+static __global__ void dequantize_block_pq2_0_f16(const block_pq2_0 * __restrict__ x, half * __restrict__ y, const int64_t k) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; // 8-weight group index
+    if (i*8 >= k) {
+        return;
+    }
+    const int64_t ib = i / (QK_PQ2_0/8);
+    const int     ig = i % (QK_PQ2_0/8);
+    const float   d  = __half2float(x[ib].d);
+    const uint32_t q = (uint32_t) x[ib].qs[2*ig] | ((uint32_t) x[ib].qs[2*ig + 1] << 8);
+    half2 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c0 = (q >> (4*j + 0)) & 3;
+        const int c1 = (q >> (4*j + 2)) & 3;
+        h[j] = __halves2half2(__float2half((float) (c0 - 1) * d), __float2half((float) (c1 - 1) * d));
+    }
+    *((uint4 *) (y + i*8)) = *((const uint4 *) h);
+}
+
+static void dequantize_block_pq2_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {
+    if (k % 8 != 0) {
+        dequantize_block_cont_cuda<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>(vx, y, k, stream);
+        return;
+    }
+    const int64_t ngroups = k/8;
+    const int nb = (int) ((ngroups + 255)/256);
+    dequantize_block_pq2_0_f16<<<nb, 256, 0, stream>>>((const block_pq2_0 *) vx, y, k);
+}
+
 static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
@@ -521,7 +553,7 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
         case GGML_TYPE_Q2_0:
             return dequantize_block_cont_cuda<QK2_0, QR2_0, dequantize_q2_0>;
         case GGML_TYPE_PQ2_0:
-            return dequantize_block_cont_cuda<QK_PQ2_0, QR_PQ2_0, dequantize_pq2_0>;
+            return dequantize_block_pq2_0_f16_cuda;
         case GGML_TYPE_Q4_0:
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:

@@ -1912,6 +1912,20 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
         return;
     }
+    // feat/prefill-opt: PQ2_0 prefill on tensor cores. From GGML_CUDA_PQ2_HGEMM_MIN tokens up, dequantise the
+    // ternary weights to f16 (exact: values are -d, 0, +d) and run a cuBLAS HMMA GEMM with f32 accumulation and
+    // f32 output instead of MMQ (int8 dp4a on Volta, activations quantised to q8_1). Off unless the env var is set.
+    {
+        static const int pq2_hgemm_min = [] {
+            const char * e = getenv("GGML_CUDA_PQ2_HGEMM_MIN");
+            return e ? atoi(e) : 0;
+        }();
+        if (pq2_hgemm_min > 0 && src0->type == GGML_TYPE_PQ2_0 && ne11 >= pq2_hgemm_min &&
+                fast_fp16_hardware_available(cc) && ggml_nelements(src0) <= (int64_t) 256*1024*1024) {
+            ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+            return;
+        }
+    }
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
